@@ -131,6 +131,9 @@ Module.register("MMM-Life360", {
     this.mapContainer = null;
     this.lastBounds = []; // remembered marker coords, for re-fitting on resume
     this.suspended = false; // set by MagicMirror when another scene is shown
+    this.needsFit = false; // true until the view has been fitted to lastBounds
+    this.fitRetryTimer = null;
+    this.resizeObserver = null;
 
     // Kick off the first fetch and start the configurable refresh loop.
     this.sendConfig();
@@ -159,9 +162,15 @@ Module.register("MMM-Life360", {
     if (!this.config.showMap) {
       return;
     }
+    this.needsFit = true;
     [50, 300, 800].forEach((delay) => {
-      setTimeout(() => this.applyMapView(), delay);
+      setTimeout(() => {
+        if (this.needsFit) {
+          this.applyMapView();
+        }
+      }, delay);
     });
+    this.scheduleFitRetry();
   },
 
   /** Send the config to the node_helper and request a fetch. */
@@ -263,6 +272,7 @@ Module.register("MMM-Life360", {
       if (!this.mapContainer) {
         this.mapContainer = document.createElement("div");
         this.mapContainer.className = "mmm-life360-map";
+        this.observeMapContainer();
       }
       this.mapContainer.style.width = this.config.mapWidth;
       this.mapContainer.style.height = this.config.mapHeight;
@@ -434,6 +444,7 @@ Module.register("MMM-Life360", {
       // Remember the marker coordinates so resume()/suspend transitions can
       // re-fit the view without re-fetching data.
       this.lastBounds = bounds;
+      this.needsFit = true;
 
       // Position the view. CRITICAL: invalidateSize() must run BEFORE fitBounds
       // /setView — the map container is (re)attached to the DOM on every
@@ -442,7 +453,7 @@ Module.register("MMM-Life360", {
       // pins). We re-apply once after paint to catch the first render where the
       // container hadn't been laid out yet.
       this.applyMapView();
-      setTimeout(() => this.applyMapView(), 300);
+      this.scheduleFitRetry();
     } catch (err) {
       Log.error(`[${this.name}] failed to render map: ${err.message}`);
     }
@@ -456,27 +467,74 @@ Module.register("MMM-Life360", {
    * the map mis-rendered when it reappears).
    */
   applyMapView() {
-    if (!this.map || this.suspended) {
-      return;
+    if (!this.map) {
+      return false;
     }
     const el = this.mapContainer;
-    // A hidden (display:none) or not-yet-laid-out container reports zero size;
-    // fitting against that is exactly what breaks the map. Bail and let a later
-    // resume()/render retry once it has real dimensions.
-    if (!el || el.offsetWidth === 0 || el.offsetHeight === 0) {
-      return;
+    // A hidden (display:none), detached or not-yet-laid-out container reports
+    // zero size; fitting against that is exactly what breaks the map. Leave
+    // needsFit set so the ResizeObserver / retry timer / resume() try again.
+    if (!el || !el.isConnected || el.offsetWidth === 0 || el.offsetHeight === 0) {
+      return false;
     }
 
-    this.map.invalidateSize();
+    this.map.invalidateSize({ animate: false });
     const bounds = this.lastBounds || [];
     if (bounds.length === 1) {
-      this.map.setView(bounds[0], this.config.mapZoom);
+      this.map.setView(bounds[0], this.config.mapZoom, { animate: false });
     } else if (bounds.length > 1) {
       this.map.fitBounds(bounds, {
         padding: [30, 30],
-        maxZoom: this.config.maxZoom
+        maxZoom: this.config.maxZoom,
+        animate: false
       });
     }
+    this.needsFit = false;
+    return true;
+  },
+
+  /**
+   * Keep retrying the fit until it succeeds. updateDom() fades the old DOM out
+   * for ~animationSpeed/2 ms before the new wrapper (holding our map container)
+   * is attached, and scene modules like MMM-Scenes2 hide/show us — in both
+   * cases the container is zero-sized/detached when new data arrives, so a
+   * one-shot fit silently does nothing and the map keeps its old view while
+   * members have moved outside it.
+   */
+  scheduleFitRetry() {
+    if (this.fitRetryTimer) {
+      clearTimeout(this.fitRetryTimer);
+    }
+    let attempts = 0;
+    const tick = () => {
+      this.fitRetryTimer = null;
+      if (!this.needsFit) {
+        return;
+      }
+      if (this.applyMapView() || ++attempts >= 40) {
+        return; // fitted, or give up (ResizeObserver/resume() still cover us)
+      }
+      this.fitRetryTimer = setTimeout(tick, 250);
+    };
+    this.fitRetryTimer = setTimeout(tick, 100);
+  },
+
+  /** Re-fit whenever the map container becomes visible or changes size. */
+  observeMapContainer() {
+    if (typeof ResizeObserver === "undefined" || this.resizeObserver) {
+      return;
+    }
+    this.resizeObserver = new ResizeObserver(() => {
+      if (!this.map) {
+        return;
+      }
+      if (this.needsFit) {
+        this.applyMapView();
+      } else if (this.mapContainer && this.mapContainer.offsetWidth > 0) {
+        this.map.invalidateSize({ animate: false });
+      }
+    });
+    this.resizeObserver.observe(this.mapContainer);
   },
 
   /**
